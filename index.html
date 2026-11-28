@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="uk"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#102a2c"><link rel="manifest" href="manifest.json">
+<title>Мої АКБ</title>
+<style>
+:root{color-scheme:light dark;--bg:#e8eeed;--card:#fff;--ink:#102a2c;--dim:#526b6d;--ok:#168a62;--low:#c43d2f}
+@media(prefers-color-scheme:dark){:root{--bg:#0c1b1d;--card:#17302f;--ink:#eef6f4;--dim:#9db8b5;--ok:#35c28e;--low:#ff7565}}
+*{box-sizing:border-box}body{margin:0;padding:16px;background:var(--bg);color:var(--ink);font-family:Roboto,sans-serif}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}h1{margin:0;font-size:24px}
+button{font:inherit;padding:12px 18px;border:0;border-radius:8px;background:var(--ink);color:var(--bg)}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-top:12px}
+section{background:var(--card);border-radius:12px;padding:16px}h2{margin:0;font-size:18px}
+.soc{font-size:68px;font-weight:700;font-variant-numeric:tabular-nums}
+.bar{height:14px;background:var(--bg);border-radius:4px;overflow:hidden}.bar i{display:block;height:100%;width:0;background:var(--ok)}
+.low .bar i{background:var(--low)}.data{white-space:pre-line;line-height:1.7}.st,#msg{color:var(--dim)}.stale .soc,.stale .data{opacity:.4}
+</style></head><body>
+<header><h1>Мої АКБ</h1><button id="all">Підключити всі збережені</button></header>
+<p id="msg"></p><main></main>
+<script>
+const SVC=0xff00,$=document.querySelector.bind(document);
+const store={get(k){try{return localStorage.getItem(k)}catch(e){return null}},set(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+let queue=Promise.resolve();
+const bats=[1,2,3].map(n=>{
+  const el=document.createElement('section');
+  el.innerHTML=`<h2>АКБ ${n}</h2><div class="soc">--%</div><div class="bar"><i></i></div><p class="data"></p><p class="st">Не вибрано</p><button>Вибрати BMS</button>`;
+  $('main').append(el);
+  const b={n,el,dev:null,busy:false,buf:[],wait:null,tx:null};
+  el.querySelector('button').onclick=()=>pick(b);
+  return b;
+});
+const status=(b,t)=>b.el.querySelector('.st').textContent=t;
+const limit=(p,ms)=>Promise.race([p,new Promise((_,r)=>setTimeout(()=>r(Error('Час очікування минув')),ms))]);
+async function pick(b){
+  try{
+    const d=await navigator.bluetooth.requestDevice({acceptAllDevices:true,optionalServices:[SVC]});
+    if(bats.some(x=>x!==b&&x.dev&&x.dev.id===d.id))return status(b,'Ця BMS вже на іншій плитці');
+    if(b.dev&&b.dev!==d&&b.dev.gatt.connected)b.dev.gatt.disconnect();
+    b.tx=null;b.dev=d;store.set('bms'+b.n,d.id);connect(b);
+  }catch(e){if(e.name!=='NotFoundError')status(b,e.message)}
+}
+function connect(b){
+  if(!b.dev||b.busy)return;b.busy=true;
+  queue=queue.then(async()=>{
+    const d=b.dev;status(b,'Підключення…');
+    try{
+      const g=await limit(d.gatt.connect(),15000);
+      const s=await limit(g.getPrimaryService(SVC),8000);
+      const rx=await s.getCharacteristic(0xff01),tx=await s.getCharacteristic(0xff02);
+      rx.oncharacteristicvaluechanged=e=>receive(b,e.target.value);
+      await limit(rx.startNotifications(),8000);
+      b.tx=tx;b.fails=0;b.el.querySelector('h2').textContent=`АКБ ${b.n} (${d.name||'BMS'})`;status(b,'Підключено');
+      d.ongattserverdisconnected=()=>{if(b.dev===d){b.tx=null;b.el.classList.add('stale');status(b,'Зв’язок втрачено')}};
+    }catch(e){d.gatt.disconnect();status(b,'Немає зв’язку, повторю. '+e.message)}
+    b.busy=false;
+  });
+}
+function receive(b,v){
+  const chunk=new Uint8Array(v.buffer,v.byteOffset,v.byteLength);
+  if(chunk[0]===0xdd)b.buf=[];
+  b.buf.push(...chunk);
+  const f=b.buf;if(f.length<7||f.length<f[3]+7)return;
+  let sum=0;for(let i=2;i<4+f[3];i++)sum+=f[i];
+  const good=f[2]===0&&((0x10000-sum)&0xffff)===((f[4+f[3]]<<8)|f[5+f[3]]);
+  if(b.wait){b.wait(good?{cmd:f[1],d:f.slice(4,4+f[3])}:null)}
+  b.buf=[];
+}
+async function ask(b,cmd){
+  const req=new Uint8Array([0xdd,0xa5,cmd,0,0xff,0x100-cmd,0x77]);
+  const reply=new Promise(r=>b.wait=r);
+  await (b.tx.writeValueWithoutResponse?b.tx.writeValueWithoutResponse(req):b.tx.writeValue(req));
+  const r=await limit(reply,3000);
+  if(!r||r.cmd!==cmd)throw Error('Некоректна відповідь BMS');
+  return r.d;
+}
+async function poll(b){
+  if(!b.tx||b.polling)return;b.polling=true;
+  try{
+    const d=await ask(b,3),u=i=>(d[i]<<8)|d[i+1];
+    const volt=u(0)/100,amp=(u(2)<<16>>16)/100,soc=d[19];
+    const temps=Array.from({length:d[22]},(_,i)=>((u(23+i*2)-2731)/10).toFixed(1)+'°').join(', ');
+    let text=`${volt.toFixed(2)} В, ${amp.toFixed(2)} А\nЗалишок ${(u(4)/100).toFixed(1)} з ${(u(6)/100).toFixed(0)} А·год\nТемпература: ${temps}\nЦикли: ${u(8)}`;
+    if(u(16))text+=`\n⚠ Захист BMS, код 0x${u(16).toString(16)}`;
+    const c=await ask(b,4),cells=[];
+    for(let i=0;i+1<c.length;i+=2)cells.push(((c[i]<<8)|c[i+1])/1000);
+    const lo=Math.min(...cells),hi=Math.max(...cells);
+    text+=`\nКомірки: ${lo.toFixed(3)}–${hi.toFixed(3)} В (різниця ${Math.round((hi-lo)*1000)} мВ)`;
+    b.el.querySelector('.soc').textContent=soc+'%';b.el.querySelector('.bar i').style.width=soc+'%';
+    b.el.querySelector('.data').textContent=text;
+    b.el.classList.toggle('low',soc<=20);b.el.classList.remove('stale');
+    status(b,'Оновлено о '+new Date().toLocaleTimeString('uk'));
+  }catch(e){b.el.classList.add('stale');status(b,e.message)}
+  b.wait=null;b.polling=false;
+}
+async function restore(){
+  if(!navigator.bluetooth){$('#msg').textContent='Web Bluetooth недоступний. Відкрийте сторінку в Chrome за HTTPS.';return}
+  if(!navigator.bluetooth.getDevices){$('#msg').textContent='Для автопідключення увімкніть прапорець у Chrome (див. інструкцію). Поки вибирайте BMS кнопками.';return}
+  const list=await navigator.bluetooth.getDevices();
+  bats.forEach(b=>{const d=list.find(x=>x.id===store.get('bms'+b.n));if(d){b.dev=d;wake(b)}});
+}
+async function wake(b){
+  if(b.dev.watchAdvertisements){
+    const stop=new AbortController();
+    try{
+      const seen=new Promise(r=>b.dev.addEventListener('advertisementreceived',r,{once:true}));
+      await b.dev.watchAdvertisements({signal:stop.signal});await limit(seen,5000);
+    }catch(e){}
+    stop.abort();
+  }
+  connect(b);
+}
+$('#all').onclick=()=>bats.forEach(b=>{if(!b.tx)connect(b)});
+setInterval(()=>bats.forEach(poll),3000);
+setInterval(()=>bats.forEach(b=>{if(b.dev&&!b.tx&&!document.hidden)connect(b)}),20000);
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+restore().catch(e=>$('#msg').textContent=e.message);
+</script></body></html>
